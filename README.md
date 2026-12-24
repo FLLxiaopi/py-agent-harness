@@ -232,6 +232,12 @@ py-agent-harness/
 
 ---
 
+## Reference Application
+
+See **[`ai-mock-interviewer`](https://github.com/FLLxiaopi/ai-mock-interviewer)** for a complete end-to-end Multi-Agent application built on top of `py-agent-harness` (3-role Planner/Interviewer/Judge state machine, lazy `question-bank-mcp` + AST-guarded `code-sandbox-mcp`, prompt-injection defense, and a 6-scenario offline Evaluation Harness).
+
+---
+
 ## License
 
 [MIT](LICENSE)
