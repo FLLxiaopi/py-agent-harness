@@ -20,14 +20,21 @@ if str(ROOT / "src") not in sys.path:
 
 from py_agent_harness import (  # noqa: E402
     BoundedAgentLoop,
+    ClaimEvidenceRule,
+    DebounceConfig,
     HITLApprovalHook,
-    LLMResponse,
     LazyMCPBroker,
+    LifecycleHookBus,
+    LLMResponse,
     LoopBudget,
     MCPServerSpec,
+    OutputGuardrail,
     PolicyGuardHook,
     PrefixCacheContextAssembler,
     ToolCall,
+    ToolOutputRedactorHook,
+    TurnBatch,
+    TurnDebouncer,
 )
 
 
@@ -199,6 +206,90 @@ async def run_demo() -> None:
             print(
                 f"    Circuit Breaker -> status={cb_res.status.value} | "
                 f"stopped_at_step={cb_res.steps_executed}/8 | reason={cb_res.reason}"
+            )
+
+            # 4) v0.2 Primitives: TurnDebouncer + LifecycleHookBus Redactor + OutputGuardrail
+            print("\n[4] v0.2 Primitives: TurnDebouncer + LifecycleHookBus + OutputGuardrail")
+            refund_rule = ClaimEvidenceRule.create(
+                "refund_claim",
+                claim_pattern=r"refund\s+(?:has\s+been\s+)?(?:issued|approved)",
+                negation_pattern=r"(?:cannot|unable\s+to|not\s+yet)",
+                required_tools={"create_refund"},
+                required_output_pattern=r'"status"\s*:\s*"approved"',
+            )
+            redactor = ToolOutputRedactorHook()
+            bus = LifecycleHookBus([PolicyGuardHook(denied_tools={"drop_database"}), redactor])
+            guardrail = OutputGuardrail(rules=[refund_rule], max_retries=1)
+
+            async def handle_debounced_batch(batch: TurnBatch[str]) -> str:
+                turns = 0
+
+                async def support_llm(msgs: list[dict[str, Any]]) -> LLMResponse:
+                    nonlocal turns
+                    turns += 1
+                    if turns == 1:
+                        # Hallucinated claim + leaked pseudo-tool tag on first try
+                        return LLMResponse(
+                            content="<think>skip tool</think>Your refund has been issued."
+                        )
+                    if turns == 2:
+                        return LLMResponse(
+                            content="Invoking verified billing tool after guardrail feedback.",
+                            tool_calls=[
+                                ToolCall(
+                                    id="rf-1",
+                                    name="create_refund",
+                                    arguments={"note": batch.joined_text(" ")},
+                                )
+                            ],
+                        )
+                    return LLMResponse(
+                        content="Verified: your refund has been approved (ID: rf_7742)."
+                    )
+
+                async def create_refund(_: dict[str, Any]) -> str:
+                    return (
+                        '{"status": "approved", "refund_id": "rf_7742", '
+                        '"api_key": "sk-secret1234567890abcd"}'
+                    )
+
+                support_loop = BoundedAgentLoop(
+                    llm_fn=support_llm,
+                    tools={"create_refund": create_refund},
+                    budget=LoopBudget(max_steps=5),
+                    hooks=bus,
+                    output_guardrail=guardrail,
+                )
+                result = await support_loop.run(
+                    [{"role": "user", "content": batch.joined_text("\n")}]
+                )
+                return (
+                    f"{result.answer} "
+                    f"(steps={result.steps_executed}, redacted={redactor.redaction_count})"
+                )
+
+            async with TurnDebouncer(
+                handle_debounced_batch,
+                config=DebounceConfig(idle_window_s=0.04, max_wait_s=0.2),
+            ) as debouncer:
+                h1 = await debouncer.submit(
+                    "cust-42", "Hi, order #7742 arrived damaged", msg_id="m1"
+                )
+                h2 = await debouncer.submit(
+                    "cust-42", "Hi, order #7742 arrived damaged", msg_id="m1"
+                )
+                h3 = await debouncer.submit("cust-42", "Please issue a refund", msg_id="m2")
+                o1, o2, o3 = await asyncio.gather(h1.wait(), h2.wait(), h3.wait())
+                d_stats = debouncer.stats()
+
+            print(
+                f"    TurnDebouncer -> enqueued={d_stats.enqueued_messages}, "
+                f"deduped={d_stats.deduped_messages}, batches={d_stats.batches_completed} "
+                f"(dup_status={o2.status.value})"
+            )
+            print(
+                f"    Guardrail + Redactor -> {o3.result} "
+                f"(same_outcome={o1.result == o3.result})"
             )
 
     print("\nAll demo scenarios completed cleanly with zero leaked child processes.")

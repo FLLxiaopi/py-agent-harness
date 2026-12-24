@@ -90,7 +90,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await broker.aclose()
 
 
-app = FastAPI(title="py-agent-harness SSE Demo", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="py-agent-harness SSE Demo", version="0.2.0", lifespan=lifespan)
 
 
 @app.get("/healthz")

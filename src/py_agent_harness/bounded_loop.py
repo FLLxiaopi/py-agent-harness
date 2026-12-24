@@ -1,24 +1,58 @@
-"""Bounded ReAct Agent Execution Loop with Security Hooks, HITL, and Circuit Breaking.
+"""Bounded ReAct Agent Execution Loop with Lifecycle Hooks, HITL, and Circuit Breaking.
 
 Eliminates runaway token bills, infinite error retries, and unbounded tool fan-out:
 - Hard budgets: ``max_steps``, ``total_timeout_s``, ``step_timeout_s``, ``max_same_error``.
 - Bounded tool concurrency via ``asyncio.Semaphore(max_tool_concurrency)``.
 - Structured ``ToolObservation`` envelope with output truncation (isolates failures).
-- Composable ``PreToolHook`` pipeline for Policy Guards and Human-in-the-Loop (HITL).
-- First-class ``ExecutionTrace`` observability for latency, token cost, and status codes.
+- Composable 4-stage ``LifecycleHookBus`` (``pre_turn`` / ``pre_tool`` / ``post_tool`` /
+  ``post_turn``) with 100% backward compatibility for v0.1 ``PreToolHook`` lists.
+- Optional native ``OutputGuardrail`` integration for pseudo-tool markup stripping and
+  tool-evidence consistency verification.
+- First-class ``StepTrace`` observability for latency, token cost, and status codes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Protocol
+from typing import Any
 
 from .context_budget import PrefixCacheContextAssembler
+from .hooks import (
+    HITLApprovalHook,
+    HookAction,
+    HookDecision,
+    LifecycleHookBus,
+    OutputGuardrailHook,
+    PolicyGuardHook,
+    PostTurnAction,
+    PostTurnContext,
+    PreToolHook,
+    PreTurnAction,
+    TurnContext,
+)
+from .output_guardrail import OutputGuardrail
+
+__all__ = [
+    "AsyncLLMCallable",
+    "AsyncToolCallable",
+    "BoundedAgentLoop",
+    "HITLApprovalHook",
+    "HookAction",
+    "HookDecision",
+    "LLMResponse",
+    "LoopBudget",
+    "LoopResult",
+    "LoopStatus",
+    "PolicyGuardHook",
+    "PreToolHook",
+    "StepTrace",
+    "ToolCall",
+    "ToolObservation",
+]
 
 
 class LoopStatus(str, Enum):
@@ -29,23 +63,8 @@ class LoopStatus(str, Enum):
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
     TIMEOUT = "TIMEOUT"
     HITL_REJECTED = "HITL_REJECTED"
+    GUARDRAIL_BLOCKED = "GUARDRAIL_BLOCKED"
     CANCELLED = "CANCELLED"
-
-
-class HookAction(str, Enum):
-    """Decision returned by a PreToolHook."""
-
-    ALLOW = "ALLOW"
-    DENY_RETURN_OBSERVATION = "DENY_RETURN_OBSERVATION"
-    ABORT_LOOP = "ABORT_LOOP"
-
-
-@dataclass(frozen=True, slots=True)
-class HookDecision:
-    """Outcome of a PreToolHook evaluation."""
-
-    action: HookAction
-    reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,72 +141,6 @@ AsyncLLMCallable = Callable[[list[dict[str, Any]]], Awaitable[LLMResponse]]
 AsyncToolCallable = Callable[[dict[str, Any]], Awaitable[str]]
 
 
-class PreToolHook(Protocol):
-    """Hook evaluated before executing each requested tool call."""
-
-    async def before_tool_call(self, call: ToolCall, step: int) -> HookDecision: ...
-
-
-class PolicyGuardHook:
-    """Deterministic allowlist / denylist and argument validator hook."""
-
-    def __init__(
-        self,
-        *,
-        allowed_tools: Iterable[str] | None = None,
-        denied_tools: Iterable[str] | None = None,
-        validators: dict[str, Callable[[dict[str, Any]], str | None]] | None = None,
-    ) -> None:
-        self._allowed = set(allowed_tools) if allowed_tools is not None else None
-        self._denied = set(denied_tools) if denied_tools is not None else set()
-        self._validators = validators or {}
-
-    async def before_tool_call(self, call: ToolCall, step: int) -> HookDecision:
-        if call.name in self._denied:
-            return HookDecision(
-                HookAction.DENY_RETURN_OBSERVATION,
-                f"Policy denied tool '{call.name}'",
-            )
-        if self._allowed is not None and call.name not in self._allowed:
-            return HookDecision(
-                HookAction.DENY_RETURN_OBSERVATION,
-                f"Tool '{call.name}' is outside the allowed policy scope",
-            )
-        validator = self._validators.get(call.name)
-        if validator is not None:
-            err = validator(call.arguments)
-            if err:
-                return HookDecision(
-                    HookAction.DENY_RETURN_OBSERVATION,
-                    f"Argument validation failed for '{call.name}': {err}",
-                )
-        return HookDecision(HookAction.ALLOW)
-
-
-class HITLApprovalHook:
-    """Human-in-the-Loop gate for high-risk or mutating tool invocations."""
-
-    def __init__(
-        self,
-        high_risk_tools: Iterable[str],
-        approver: Callable[[ToolCall, int], Awaitable[tuple[bool, str]]],
-        *,
-        abort_on_reject: bool = True,
-    ) -> None:
-        self._high_risk = set(high_risk_tools)
-        self._approver = approver
-        self._abort_on_reject = abort_on_reject
-
-    async def before_tool_call(self, call: ToolCall, step: int) -> HookDecision:
-        if call.name not in self._high_risk:
-            return HookDecision(HookAction.ALLOW)
-        approved, note = await self._approver(call, step)
-        if approved:
-            return HookDecision(HookAction.ALLOW)
-        action = HookAction.ABORT_LOOP if self._abort_on_reject else HookAction.DENY_RETURN_OBSERVATION
-        return HookDecision(action, note or f"Human reviewer rejected '{call.name}'")
-
-
 class BoundedAgentLoop:
     """Production-minded bounded ReAct loop with concurrency control, hooks, and observability."""
 
@@ -197,16 +150,26 @@ class BoundedAgentLoop:
         tools: dict[str, AsyncToolCallable],
         *,
         budget: LoopBudget | None = None,
-        hooks: list[PreToolHook] | None = None,
+        hooks: LifecycleHookBus | Sequence[Any] | None = None,
+        output_guardrail: OutputGuardrail | None = None,
         context_assembler: PrefixCacheContextAssembler | None = None,
         max_context_tokens: int | None = None,
     ) -> None:
         self._llm = llm_fn
         self._tools = tools
         self._budget = budget or LoopBudget()
-        self._hooks = hooks or []
+        bus = LifecycleHookBus.from_hooks(hooks)
+        if output_guardrail is not None:
+            bus = bus.copy() if isinstance(hooks, LifecycleHookBus) else bus
+            bus.register(OutputGuardrailHook(output_guardrail))
+        self._hook_bus = bus
         self._assembler = context_assembler
         self._max_context_tokens = max_context_tokens
+
+    @property
+    def hook_bus(self) -> LifecycleHookBus:
+        """Expose the normalized lifecycle hook bus used by this loop."""
+        return self._hook_bus
 
     async def run(
         self,
@@ -222,6 +185,8 @@ class BoundedAgentLoop:
         messages: list[dict[str, Any]] = [dict(m) for m in initial_messages]
         trace: list[StepTrace] = []
         error_counts: dict[str, int] = {}
+        run_metadata: dict[str, Any] = {}
+        guardrail_retries_used = 0
         total_prompt_tokens = 0
         total_completion_tokens = 0
         sem = asyncio.Semaphore(max(1, self._budget.max_tool_concurrency))
@@ -248,6 +213,26 @@ class BoundedAgentLoop:
                     reason="total_timeout_s exceeded",
                 )
 
+            # Stage 1: pre_turn hooks
+            pre_turn_ctx = TurnContext(
+                step=step,
+                messages=tuple(messages),
+                trace=tuple(trace),
+                remaining_timeout_s=remaining,
+                total_prompt_tokens=total_prompt_tokens,
+                total_completion_tokens=total_completion_tokens,
+                metadata=run_metadata,
+            )
+            pre_turn_decision = await self._hook_bus.run_pre_turn(pre_turn_ctx)
+            if pre_turn_decision.action == PreTurnAction.ABORT:
+                return _finish(
+                    LoopStatus.GUARDRAIL_BLOCKED,
+                    f"Execution halted by pre-turn hook: {pre_turn_decision.reason}",
+                    reason=pre_turn_decision.reason,
+                )
+            if pre_turn_decision.messages is not None:
+                messages = [dict(m) for m in pre_turn_decision.messages]
+
             outbound = self._prepare_outbound(messages, static_system=static_system)
             llm_t0 = loop.time()
             try:
@@ -267,7 +252,6 @@ class BoundedAgentLoop:
             total_completion_tokens += resp.completion_tokens
 
             if not resp.tool_calls:
-                messages.append({"role": "assistant", "content": resp.content})
                 trace.append(
                     StepTrace(
                         step=step,
@@ -276,7 +260,53 @@ class BoundedAgentLoop:
                         completion_tokens=resp.completion_tokens,
                     )
                 )
-                return _finish(LoopStatus.OK, resp.content)
+
+                # Stage 4: post_turn hooks (e.g., OutputGuardrail)
+                post_turn_ctx = PostTurnContext(
+                    step=step,
+                    answer=resp.content,
+                    trace=tuple(trace),
+                    messages=tuple(messages),
+                    guardrail_retries_used=guardrail_retries_used,
+                    remaining_steps=self._budget.max_steps - step,
+                    metadata=run_metadata,
+                )
+                post_decision = await self._hook_bus.run_post_turn(post_turn_ctx)
+                if post_decision.action == PostTurnAction.ABORT:
+                    blocked_answer = (
+                        post_decision.answer
+                        if post_decision.answer is not None
+                        else f"Output blocked by guardrail: {post_decision.reason}"
+                    )
+                    messages.append({"role": "assistant", "content": blocked_answer})
+                    return _finish(
+                        LoopStatus.GUARDRAIL_BLOCKED,
+                        blocked_answer,
+                        reason=post_decision.reason,
+                    )
+                if post_decision.action == PostTurnAction.RETRY:
+                    guardrail_retries_used += 1
+                    recorded_answer = (
+                        post_decision.answer if post_decision.answer is not None else resp.content
+                    )
+                    messages.append({"role": "assistant", "content": recorded_answer})
+                    feedback = (
+                        post_decision.feedback
+                        or "Revise your response to comply with output verification rules."
+                    )
+                    messages.append(
+                        {"role": "user", "content": f"[GUARDRAIL_CORRECTION] {feedback}"}
+                    )
+                    continue
+
+                final_answer = (
+                    post_decision.answer
+                    if post_decision.action == PostTurnAction.REPLACE
+                    and post_decision.answer is not None
+                    else resp.content
+                )
+                messages.append({"role": "assistant", "content": final_answer})
+                return _finish(LoopStatus.OK, final_answer, reason=post_decision.reason)
 
             messages.append(
                 {
@@ -289,11 +319,13 @@ class BoundedAgentLoop:
                 }
             )
 
-            # Evaluate pre-tool hooks deterministically in declared order before fan-out
+            # Stage 2: pre_tool hooks deterministically in priority order before fan-out
             allowed_calls: list[ToolCall] = []
+            effective_calls_by_id: dict[str, ToolCall] = {}
             pre_observations: dict[str, ToolObservation] = {}
             for tc in resp.tool_calls:
-                decision = await self._evaluate_hooks(tc, step)
+                decision, effective_tc = await self._hook_bus.run_pre_tool(tc, step)
+                effective_calls_by_id[tc.id] = effective_tc
                 if decision.action == HookAction.ABORT_LOOP:
                     obs = ToolObservation(
                         tool_call_id=tc.id,
@@ -327,7 +359,7 @@ class BoundedAgentLoop:
                         error_type="PolicyDenied",
                     )
                 else:
-                    allowed_calls.append(tc)
+                    allowed_calls.append(effective_tc)
 
             # Bounded parallel fan-out for approved tools
             exec_tasks = [
@@ -344,7 +376,15 @@ class BoundedAgentLoop:
                     await asyncio.gather(*exec_tasks, return_exceptions=True)
                 raise
 
-            by_id = {**pre_observations, **{obs.tool_call_id: obs for obs in exec_results}}
+            # Stage 3: post_tool hooks (e.g., redaction, folding, telemetry)
+            processed_exec: dict[str, ToolObservation] = {}
+            for obs in exec_results:
+                call_obj = effective_calls_by_id[obs.tool_call_id]
+                processed_exec[obs.tool_call_id] = await self._hook_bus.run_post_tool(
+                    call_obj, obs, step
+                )
+
+            by_id = {**pre_observations, **processed_exec}
             ordered_obs = [by_id[tc.id] for tc in resp.tool_calls]
             trace.append(
                 StepTrace(
@@ -415,13 +455,6 @@ class BoundedAgentLoop:
             max_tokens=self._max_context_tokens,
         )
         return assembled.messages
-
-    async def _evaluate_hooks(self, call: ToolCall, step: int) -> HookDecision:
-        for hook in self._hooks:
-            decision = await hook.before_tool_call(call, step)
-            if decision.action != HookAction.ALLOW:
-                return decision
-        return HookDecision(HookAction.ALLOW)
 
     async def _exec_one(
         self,
