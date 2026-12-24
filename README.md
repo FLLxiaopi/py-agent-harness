@@ -6,12 +6,13 @@
 [![Core Deps: Zero](https://img.shields.io/badge/core%20deps-0%20(stdlib%20only)-brightgreen.svg)](#quickstart-zero-api-keys)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`py-agent-harness` distills four high-leverage runtime primitives extracted from real-world AI Agent backend engineering — cleanly isolated in **~1,400 lines of standard-library Python `asyncio`**, runnable in 3 seconds with zero external SDKs and zero API keys:
+`py-agent-harness` distills production-critical AI Agent runtime primitives into clean, standard-library Python `asyncio` — runnable in 3 seconds with zero external SDKs and zero API keys, and ready to connect to DeepSeek, Ollama, vLLM, or OpenAI via its built-in OpenAI-compatible adapter:
 
 1. **`LazyMCPBroker`** — Real JSON-RPC 2.0 over stdio MCP gateway exposing **4 meta-tools** (`broker_list_servers`, `broker_list_tools`, `broker_call_tool`, `broker_stop_server`), backed by an **atomic disk schema cache** and **in-flight-aware idle TTL reaping**.
 2. **`AsyncSingleflight`** — Cancellation-safe concurrent call deduplicator with waiter reference counting: prevents cold-start thundering herds without letting a single cancelled caller cascade-kill peer waiters.
 3. **`BoundedAgentLoop`** — Deterministic ReAct execution loop with hard budgets (`max_steps`, `total_timeout_s`, `step_timeout_s`, `max_same_error`), `asyncio.Semaphore` tool concurrency caps, structured `ToolObservation` isolation, composable **Policy / HITL approval hooks**, and per-step latency/token tracing.
 4. **`PrefixCacheContextAssembler`** — Token-budget context packer that keeps `messages[0]` byte-for-byte immutable for LLM KV Prefix Cache hits while pruning history oldest-first without ever splitting `assistant(tool_calls) + tool*` atomic turns.
+5. **`OpenAICompatClient`** — Zero-dep `/v1/chat/completions` adapter (uses `httpx.AsyncClient` when installed, transparently falls back to `asyncio.to_thread` + `urllib`) handling strict `tool_calls` wire serialization, malformed JSON argument recovery, and `429`/`5xx` exponential backoff for **DeepSeek / Ollama / vLLM / OpenAI**.
 
 ---
 
@@ -86,7 +87,7 @@ PYTHONPATH=src python -m examples.benchmark
 Requires **Python 3.11+**. Core modules and tests require **zero third-party installs**.
 
 ```bash
-# 1. Run full unit + real stdio JSON-RPC MCP integration test suite (22 tests)
+# 1. Run full unit + real stdio MCP + local HTTP OpenAI-compat test suite (27 tests)
 PYTHONPATH=src python -W always -m unittest discover -s tests -v
 
 # 2. Run end-to-end demo (Lazy MCP cold cache, Singleflight spawn, Idle TTL reap, HITL gate, Circuit Breaker)
@@ -94,6 +95,26 @@ PYTHONPATH=src python -m examples.demo_e2e
 
 # 3. Reproduce benchmarks locally
 PYTHONPATH=src python -m examples.benchmark
+```
+
+### Connect to Real Models (DeepSeek / Local Ollama / vLLM)
+
+```bash
+# DeepSeek API
+export OPENAI_BASE_URL="https://api.deepseek.com/v1"
+export OPENAI_MODEL="deepseek-chat"
+export OPENAI_API_KEY="sk-..."
+PYTHONPATH=src python -m examples.run_openai_compat
+
+# Local Ollama (zero API key)
+export OPENAI_BASE_URL="http://127.0.0.1:11434/v1"
+export OPENAI_MODEL="qwen2.5:7b"
+PYTHONPATH=src python -m examples.run_openai_compat
+
+# Local vLLM / SGLang
+export OPENAI_BASE_URL="http://127.0.0.1:8000/v1"
+export OPENAI_MODEL="Qwen/Qwen2.5-14B-Instruct"
+PYTHONPATH=src python -m examples.run_openai_compat
 ```
 
 On Windows PowerShell:
@@ -187,13 +208,15 @@ py-agent-harness/
 │   ├── singleflight.py       # Cancellation-safe AsyncSingleflight with waiter refcounting
 │   ├── lazy_mcp.py           # Real JSON-RPC 2.0 stdio LazyMCPBroker (4 meta-tools + TTL reap)
 │   ├── bounded_loop.py       # BoundedAgentLoop + Policy/HITL hooks + ExecutionTrace
-│   └── context_budget.py     # Prefix-cache-safe atomic tool-turn context assembler
+│   ├── context_budget.py     # Prefix-cache-safe atomic tool-turn context assembler
+│   └── openai_compat.py      # Zero-dep / httpx OpenAI-compatible adapter (DeepSeek/Ollama/vLLM)
 ├── examples/
 │   ├── mock_mcp_server.py    # Zero-dep JSON-RPC 2.0 stdio MCP server subprocess
 │   ├── demo_e2e.py           # End-to-end runnable demo (zero API keys)
+│   ├── run_openai_compat.py  # Live runner for DeepSeek / Ollama / vLLM / OpenAI endpoints
 │   ├── benchmark.py          # Reproducible token / singleflight / circuit-breaker benchmarks
 │   └── fastapi_sse_app.py    # Optional FastAPI SSE adapter with generation_id & disconnect cancel
-├── tests/                    # 22 unittest/pytest async unit & real-subprocess integration tests
+├── tests/                    # 27 unittest/pytest async unit, stdio MCP & real-HTTP integration tests
 ├── Dockerfile                # Rootless Python 3.12 + tini PID 1
 ├── pyproject.toml            # PEP 621 packaging (zero core deps, optional [server] / [dev])
 └── .github/workflows/ci.yml  # Cross-OS (Linux + Windows) & Python 3.11–3.13 CI matrix

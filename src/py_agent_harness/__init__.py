@@ -26,6 +26,14 @@ from .lazy_mcp import (
     MCPServerSpec,
     ToolSchema,
 )
+from .openai_compat import (
+    OpenAICompatClient,
+    OpenAICompatConfig,
+    OpenAICompatError,
+    format_openai_tools,
+    parse_openai_response,
+    serialize_messages_for_openai,
+)
 from .singleflight import AsyncSingleflight, SingleflightStats
 
 __all__ = [
@@ -42,6 +50,9 @@ __all__ = [
     "LoopResult",
     "LoopStatus",
     "MCPServerSpec",
+    "OpenAICompatClient",
+    "OpenAICompatConfig",
+    "OpenAICompatError",
     "PolicyGuardHook",
     "PreToolHook",
     "PrefixCacheContextAssembler",
@@ -51,6 +62,9 @@ __all__ = [
     "ToolObservation",
     "ToolSchema",
     "estimate_message_tokens",
+    "format_openai_tools",
+    "parse_openai_response",
+    "serialize_messages_for_openai",
 ]
 
 __version__ = "0.1.0"
